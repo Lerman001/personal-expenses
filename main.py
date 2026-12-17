@@ -3,6 +3,11 @@
 from datetime import date
 from pathlib import Path
 import sqlite3
+import sys
+import os
+from analysis import Month, money, previous, totals
+from journal import parse_amount
+from demo import fill
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -10,9 +15,40 @@ from journal import ALL_CATEGORIES, CATEGORIES, Journal
 from journal import current_period, format_amount, parse_date, parse_expense
 
 
-APP_NAME = "Учёт личных расходов"
+APP_NAME = "Учёт личных расходов 2.0"
 DATE_FORMAT = "%d.%m.%Y"
-DB_PATH = Path(__file__).resolve().parent / "data" / "expenses.db"
+BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+NAVY = "#142c45"
+TEAL = "#007567"
+MUTED = "#52697f"
+BG = "#ecf1f6"
+RED = "#ad3434"
+WHITE = "#ffffff"
+
+
+def label(frame, text, size=15, color=NAVY, bold=False):
+    return tk.Label(frame, text=text, bg=WHITE if isinstance(frame, ttk.Treeview) else frame["bg"], fg=color, anchor="w",
+                    font=("Segoe UI", -size, "bold" if bold else "normal"))
+
+
+def button(frame, text, action, accent=False):
+    return tk.Button(frame, text=text, command=action, relief="flat", bd=0, padx=13, pady=7,
+                     font=("Segoe UI", -15, "bold"), cursor="hand2",
+                     bg=TEAL if accent else "#e4edf5", fg=WHITE if accent else NAVY,
+                     activebackground="#075b59", activeforeground=WHITE)
+
+
+HELP = """Новая запись
+Введите дату ДД.ММ.ГГГГ не позднее сегодняшней. Сумма от 0,01 до 999 999,99 ₽ без пробелов, с точкой или запятой. Выберите категорию. Комментарий до 200 символов можно оставить пустым. Нажмите «Добавить».
+
+Работа со строкой
+Дважной щелчок открывает запись целиком. После правки нажмите «Сохранить». Кнопка «Очистить» отменит правку. Удаление требует подтверждения.
+
+Период
+Обе границы включены. Задайте даты и категорию, затем нажмите «Применить». «Текущий месяц» сбросит фильтры. «Месяцем ранее» отсчитывается от начала применённого периода.
+
+Бюджет и отчёт
+Правая колонка учитывает все категории месяца первой даты фильтра. Укажите лимит и нажмите «Задать». С 80 % появится предупреждение. Разница рассчитана по всем записям двух месяцев. «Отчёт за месяц» открывает сводку. Файл HTML сохраняется в reports рядом с программой. Его можно открыть в браузере и распечатать."""
 
 
 class ExpenseApp:
@@ -34,134 +70,172 @@ class ExpenseApp:
         self.status = tk.StringVar()
 
         root.title(APP_NAME)
-        root.geometry("1080x665")
-        root.minsize(900, 590)
-        root.configure(background="#edf2f5")
+        root.geometry("1220x723")
+        root.minsize(1100, 660)
+        root.configure(bg=BG)
         root.protocol("WM_DELETE_WINDOW", self.close)
-        self._style()
+        self.demo = journal.path.name == "demo.db"
+        self.page = None
+        self.limit = tk.StringVar()
         self._build()
         self.clear_form()
-        self.reset_filter()
+        self.choose(date(2026, 10, 1) if self.demo else date.today())
+        root.bind("<F1>", lambda event: self.help())
+        root.bind("<Escape>", lambda event: self.back())
 
-    def _style(self) -> None:
-        self.root.option_add("*Font", ("Segoe UI", 10))
-        style = ttk.Style(self.root)
+    def _build(self):
+        style = ttk.Style()
         style.theme_use("clam")
-        style.configure("TFrame", background="#edf2f5")
-        style.configure("Surface.TFrame", background="#ffffff")
-        style.configure("TLabel", background="#ffffff", foreground="#172c37")
-        style.configure("Heading.TLabel", font=("Segoe UI", 12, "bold"))
-        style.configure("Summary.TLabel", font=("Segoe UI", 18, "bold"), foreground="#075c52")
-        style.configure("Status.TLabel", background="#edf2f5", foreground="#2c4857")
-        style.configure("Error.TLabel", background="#edf2f5", foreground="#af2118")
-        style.configure("TButton", padding=(12, 6))
-        style.configure("Accent.TButton", background="#097566", foreground="#ffffff")
-        style.map("Accent.TButton", background=[("active", "#075f53")])
-        style.configure("Treeview", rowheight=27, fieldbackground="#ffffff", background="#ffffff")
-        style.configure("Treeview.Heading", background="#e8eef2", foreground="#172c37",
-                        font=("Segoe UI", 10, "bold"), padding=5)
-        style.map("Treeview", background=[("selected", "#d0ebe7")],
-                  foreground=[("selected", "#163c38")])
+        style.configure("Treeview", font=("Segoe UI", -15), rowheight=34,
+                        foreground=NAVY, borderwidth=0, background=WHITE, fieldbackground=WHITE)
+        style.configure("Treeview.Heading", font=("Segoe UI", -14, "bold"),
+                        foreground=MUTED, background=BG, relief="flat", padding=6)
+        style.map("Treeview", background=[("selected", "#c1e8e3")], foreground=[("selected", NAVY)])
+        style.configure("TEntry", padding=6)
+        style.configure("TCombobox", padding=6)
+        self.root.option_add("*TCombobox*Listbox.font", ("Segoe UI", -16))
+        self.home = tk.Frame(self.root, bg=BG)
+        self.home.pack(fill="both", expand=True)
+        header = tk.Frame(self.home, bg=NAVY, padx=21, pady=10)
+        header.pack(fill="x")
+        label(header, APP_NAME, 23, WHITE, True).pack(side="left")
+        if self.demo:
+            label(header, "   /   Демонстрация", 16, "#8de6d4").pack(side="left")
+        button(header, "Справка    F1", self.help).pack(side="right")
+        self.status_label = label(self.home, "", 15, TEAL, True)
+        self.status_label.config(textvariable=self.status)
+        self.status_label.pack(side="bottom", fill="x", padx=21, pady=6)
+        self._form()
+        body = tk.Frame(self.home, bg=BG)
+        body.pack(fill="both", expand=True, padx=16)
+        self.side = tk.Frame(body, bg=WHITE, width=342, padx=16, pady=10)
+        self.side.pack(side="right", fill="y", padx=(12, 0))
+        self.side.pack_propagate(False)
+        left = tk.Frame(body, bg=WHITE, padx=13, pady=12)
+        left.pack(fill="both", expand=True)
+        self._filters(left)
+        self._table(left)
+        self._budget()
 
-    def _field(self, parent, column, label, variable, values=None):
-        ttk.Label(parent, text=label).grid(row=0, column=column, padx=(0, 12), pady=(0, 4), sticky="w")
-        if values is not None:
-            field = ttk.Combobox(parent, textvariable=variable, values=values, state="readonly", width=17)
+    def _field(self, frame, col, var, width, values=None, title=None):
+        if title:
+            label(frame, title, 14, MUTED, True).grid(row=0, column=col, sticky="w", pady=(0, 3))
+        if values:
+            widget = ttk.Combobox(frame, textvariable=var, values=values, state="readonly")
         else:
-            field = ttk.Entry(parent, textvariable=variable, width=15)
-        field.grid(row=1, column=column, padx=(0, 12), sticky="ew")
-        return field
+            widget = ttk.Entry(frame, textvariable=var)
+        widget.configure(width=width, font=("Segoe UI", -16))
+        widget.grid(row=1, column=col, sticky="ew", padx=(0, 8))
+        return widget
 
-    def _build(self) -> None:
-        banner = tk.Frame(self.root, background="#143341", padx=22, pady=12)
-        banner.pack(fill="x")
-        tk.Label(banner, text=APP_NAME, background="#143341", foreground="#ffffff",
-                 font=("Segoe UI", 18, "bold")).pack(anchor="w")
+    def _form(self):
+        frame = tk.Frame(self.home, bg=WHITE, padx=15, pady=11)
+        frame.pack(fill="x", padx=16, pady=12)
+        frame.columnconfigure(3, weight=1)
+        self.date_box = self._field(frame, 0, self.day, 12, title="Дата")
+        self.amount_box = self._field(frame, 1, self.amount, 12, title="Сумма, ₽")
+        self._field(frame, 2, self.category, 14, CATEGORIES, "Категория")
+        self._field(frame, 3, self.note, 13, title="Комментарий")
+        self.save_button = button(frame, "Добавить", self.save, True)
+        self.save_button.grid(row=1, column=4)
+        button(frame, "Очистить", self.clear_form).grid(row=1, column=5, padx=(8, 0))
 
-        form = ttk.Frame(self.root, style="Surface.TFrame", padding=(14, 8))
-        form.pack(fill="x", padx=18, pady=(12, 6))
-        form.columnconfigure(3, weight=1)
-        self.day_entry = self._field(form, 0, "Дата (дд.мм.гггг)", self.day)
-        self._field(form, 1, "Сумма, руб.", self.amount)
-        self._field(form, 2, "Категория", self.category, CATEGORIES)
-        self._field(form, 3, "Комментарий", self.note)
-        self.save_button = ttk.Button(form, text="Добавить", command=self.save, style="Accent.TButton")
-        self.save_button.grid(row=1, column=4, padx=(0, 6))
-        ttk.Button(form, text="Сбросить ввод", command=self.clear_form).grid(row=1, column=5)
+    def _filters(self, left):
+        top = tk.Frame(left, bg=WHITE)
+        top.pack(fill="x")
+        label(top, "Журнал", 21, NAVY, True).pack(side="left")
+        button(top, "Текущий месяц", self.reset_filter).pack(side="right")
+        button(top, "Месяцем ранее", self.earlier).pack(side="right", padx=7)
+        filters = tk.Frame(left, bg=WHITE)
+        filters.pack(fill="x", pady=10)
+        self._field(filters, 0, self.filter_start, 11)
+        self._field(filters, 1, self.filter_end, 11)
+        self._field(filters, 2, self.filter_category, 15, (ALL_CATEGORIES, *CATEGORIES))
+        filters.columnconfigure(2, weight=1)
+        button(filters, "Применить", self.apply_filter, True).grid(row=1, column=3)
+        self.active = label(left, "", 14, MUTED)
+        self.active.pack(fill="x", pady=(0, 6))
 
-        filters = ttk.Frame(self.root, style="Surface.TFrame", padding=(14, 7))
-        filters.pack(fill="x", padx=18, pady=(0, 7))
-        self._field(filters, 0, "Период с", self.filter_start)
-        self._field(filters, 1, "По", self.filter_end)
-        self._field(filters, 2, "Категория в таблице", self.filter_category,
-                    (ALL_CATEGORIES, *CATEGORIES))
-        self.filter_button = ttk.Button(filters, text="Применить", command=self.apply_filter)
-        self.filter_button.grid(row=1, column=3, padx=(0, 6))
-        self.reset_button = ttk.Button(filters, text="Текущий месяц", command=self.reset_filter)
-        self.reset_button.grid(row=1, column=4)
-        filters.columnconfigure(5, weight=1)
-
-        content = ttk.Frame(self.root, padding=(18, 0, 18, 0))
-        content.pack(fill="both", expand=True)
-        journal = ttk.Frame(content, style="Surface.TFrame", padding=(12, 8))
-        journal.pack(side="left", fill="both", expand=True)
-        journal.columnconfigure(0, weight=1)
-        journal.rowconfigure(1, weight=1)
-        ttk.Label(journal, text="Журнал расходов", style="Heading.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(0, 7)
-        )
-        self.table = ttk.Treeview(journal, columns=("day", "category", "note", "amount"),
-                                  show="headings", selectmode="browse", height=7)
-        self.table.grid(row=1, column=0, sticky="nsew")
-        scroller = ttk.Scrollbar(journal, orient="vertical", command=self.table.yview)
-        scroller.grid(row=1, column=1, sticky="ns")
-        self.table.configure(yscrollcommand=scroller.set)
-        for key, title, width, stretch in (
-            ("day", "Дата", 92, False), ("category", "Категория", 112, False),
-            ("note", "Комментарий", 180, True), ("amount", "Сумма, руб.", 95, False),
-        ):
-            anchor = "e" if key == "amount" else "w"
-            self.table.heading(key, text=title, anchor=anchor)
-            self.table.column(key, width=width, anchor=anchor, stretch=stretch)
-        self.table.tag_configure("alternate", background="#f2f6f8")
+    def _table(self, left):
+        bottom = tk.Frame(left, bg=WHITE)
+        bottom.pack(side="bottom", fill="x", pady=(9, 0))
+        self.summary = label(bottom, "", 17, NAVY, True)
+        self.summary.pack(side="left")
+        button(bottom, "Удалить", self.delete).pack(side="right")
+        button(bottom, "Изменить", self.begin_edit).pack(side="right", padx=6)
+        scroll = ttk.Scrollbar(left)
+        scroll.pack(side="right", fill="y")
+        cols = ("Дата", "Категория", "Комментарий", "Сумма, ₽")
+        self.table = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse",
+                                  height=3, yscrollcommand=scroll.set)
+        for col, width in zip(cols, (118, 135, 110, 143)):
+            anchor = "e" if col == cols[-1] else "w"
+            self.table.heading(col, text=col, anchor=anchor)
+            self.table.column(col, width=width, anchor=anchor, stretch=col == cols[2])
+        self.table.tag_configure("alternate", background="#f3f7fa")
+        self.table.pack(fill="both", expand=True)
         self.table.bind("<Double-1>", self.begin_edit)
-        actions = ttk.Frame(journal, style="Surface.TFrame")
-        actions.grid(row=2, column=0, sticky="w", pady=(8, 0))
-        self.edit_button = ttk.Button(actions, text="Изменить", command=self.begin_edit)
-        self.edit_button.pack(side="left", padx=(0, 6))
-        self.delete_button = ttk.Button(actions, text="Удалить", command=self.delete)
-        self.delete_button.pack(side="left")
+        self.table.bind("<Return>", self.begin_edit)
+        scroll.config(command=self.table.yview)
+        self.empty = label(self.table, "За этот период записей нет", 17, MUTED)
+        self.table.bind("<Configure>", self.defer_fit)
+        self.table.bind("<ButtonRelease-1>", self.defer_fit)
+        self.fit_job = None
 
-        summary = ttk.Frame(content, style="Surface.TFrame", padding=(14, 10))
-        summary.pack(side="right", fill="y", padx=(9, 0))
-        ttk.Label(summary, text="Итого за период", font=("Segoe UI", 11, "bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w"
-        )
-        ttk.Label(summary, textvariable=self.total, style="Summary.TLabel",
-                  font=("Segoe UI", 17, "bold")).grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(3, 2)
-        )
-        ttk.Label(summary, textvariable=self.count).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(0, 8)
-        )
-        ttk.Separator(summary).grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 5))
-        self.category_totals = {}
-        for row, name in enumerate(CATEGORIES, start=4):
-            value = tk.StringVar()
-            self.category_totals[name] = value
-            ttk.Label(summary, text=name).grid(row=row, column=0, sticky="w", pady=3)
-            ttk.Label(summary, textvariable=value).grid(row=row, column=1, sticky="e", padx=(10, 0))
+    def defer_fit(self, event):
+        if self.fit_job:
+            self.root.after_cancel(self.fit_job)
+        self.fit_job = self.root.after_idle(self.fit_notes)
 
-        self.status_label = ttk.Label(self.root, textvariable=self.status, style="Status.TLabel")
-        self.status_label.pack(fill="x", padx=20, pady=7)
+    def fit_notes(self, event=None):
+        # В форме редактирования всегда доступен исходный комментарий.
+        import tkinter.font as font
+        face = font.Font(family="Segoe UI", size=-15)
+        width = self.table.column("Комментарий", "width") - 13
+        for key, row in self.rows.items():
+            text = row.data.note
+            if len(text) * 18 > width and face.measure(text) > width:
+                lo, hi = 0, len(text)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if face.measure(text[:mid] + "…") <= width:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                text = text[:lo] + "…"
+            if text:
+                self.table.set(key, "Комментарий", text)
 
-    def _message(self, text: str, error: bool = False) -> None:
-        self.status_label.configure(style="Error.TLabel" if error else "Status.TLabel")
+    def _budget(self):
+        f = self.side
+        self.heading = label(f, "", 18, NAVY, True)
+        self.heading.pack(fill="x")
+        self.spent = label(f, "", 23, TEAL, True)
+        self.spent.pack(fill="x")
+        self.compare = label(f, "", 14, MUTED)
+        self.compare.pack(fill="x")
+        self.chart = tk.Canvas(f, bg=WHITE, highlightthickness=0, height=141)
+        self.chart.pack(fill="x", pady=4)
+        self.caption = label(f, "", 15, NAVY, True)
+        self.caption.pack(fill="x")
+        row = tk.Frame(f, bg=WHITE)
+        row.pack(fill="x", pady=5)
+        row.columnconfigure(0, weight=1)
+        self._field(row, 0, self.limit, 10)
+        button(row, "Задать", self.set_limit).grid(row=1, column=1)
+        self.alert = label(f, "", 15, TEAL, True)
+        self.alert.pack(fill="x")
+        self.advice = label(f, "", 14, MUTED)
+        self.advice.pack(fill="x")
+        button(f, "Отчёт за месяц", self.report, True).pack(side="bottom", fill="x", pady=3)
+
+    def _message(self, text, error=False):
+        self.status_label.configure(fg=RED if error else TEAL)
         self.status.set(text)
 
     def clear_form(self) -> None:
         self.edit_id = None
-        self.day.set(date.today().strftime(DATE_FORMAT))
+        self.day.set("20.10.2026" if self.demo else date.today().strftime(DATE_FORMAT))
         self.amount.set("")
         self.category.set(CATEGORIES[0])
         self.note.set("")
@@ -180,8 +254,8 @@ class ExpenseApp:
         self.amount.set(format_amount(data.kopecks, grouped=False))
         self.category.set(data.category)
         self.note.set(data.note)
-        self.save_button.configure(text="Сохранить изменения")
-        self._message("Измените поля и нажмите «Сохранить изменения».")
+        self.save_button.configure(text="Сохранить")
+        self._message("Измените поля и нажмите «Сохранить».")
 
     def save(self) -> None:
         try:
@@ -200,6 +274,9 @@ class ExpenseApp:
             return
         self.clear_form()
         if self.refresh(self.period):
+            start, end, category = self.period
+            if not start <= data.day <= end or category not in (ALL_CATEGORIES, data.category):
+                result += " Запись за пределами фильтра."
             self._message(result)
 
     def delete(self) -> None:
@@ -209,8 +286,10 @@ class ExpenseApp:
             return
         record = self.rows[selected[0]]
         prompt = f"Удалить расход «{record.data.category}» на {format_amount(record.data.kopecks)} руб.?"
-        if not messagebox.askyesno("Удаление расхода", prompt, parent=self.root):
-            return
+        self.show_page("Подтвердите удаление", prompt, "Удалить", lambda: self.remove(record))
+
+    def remove(self, record):
+        self.back()
         try:
             self.journal.delete(record.id)
         except ValueError as error:
@@ -225,7 +304,15 @@ class ExpenseApp:
             self._message("Расход удалён.")
 
     def reset_filter(self) -> None:
-        start, end = current_period(date.today())
+        self.choose(date.today())
+
+    def earlier(self):
+        day = previous(self.period[0])
+        if day:
+            self.choose(day)
+
+    def choose(self, day):
+        start, end = current_period(day)
         self.filter_start.set(start.strftime(DATE_FORMAT))
         self.filter_end.set(end.strftime(DATE_FORMAT))
         self.filter_category.set(ALL_CATEGORIES)
@@ -246,47 +333,138 @@ class ExpenseApp:
         if self.refresh((start, end, category)):
             self._message("Фильтр применён.")
 
-    def refresh(self, period: tuple[date, date, str]) -> bool:
+
+
+    def refresh(self, period):
         try:
             records = self.journal.select(*period)
-        except (sqlite3.Error, ValueError):
-            self._message("Не удалось прочитать расходы из базы данных.", error=True)
+            month = Month(self.journal, period[0])
+        except (sqlite3.Error, ValueError, OverflowError):
+            self._message("Ошибка чтения. Проверьте файл базы и повторите попытку.", True)
             return False
-
         self.period = period
-        self.rows = {str(record.id): record for record in records}
-        children = self.table.get_children()
-        if children:
-            self.table.delete(*children)
-        by_category = dict.fromkeys(CATEGORIES, 0)
-        for index, (key, record) in enumerate(self.rows.items()):
-            data = record.data
+        start, end, name = period
+        self.active.config(text=f"{start:%d.%m.%Y}  —  {end:%d.%m.%Y}    /    {name}")
+        self.rows = {str(r.id): r for r in records}
+        self.table.delete(*self.table.get_children())
+        for index, (key, row) in enumerate(self.rows.items()):
+            d = row.data
             self.table.insert("", "end", iid=key, values=(
-                data.day.strftime(DATE_FORMAT), data.category, data.note, format_amount(data.kopecks)
+                d.day.strftime(DATE_FORMAT), d.category, "", format_amount(d.kopecks)
             ), tags=("alternate",) if index % 2 else ())
-            by_category[data.category] += data.kopecks
-
-        self.total.set(f"{format_amount(sum(by_category.values()))} руб.")
-        self.count.set(f"Количество расходов: {len(records)}")
-        for name, value in self.category_totals.items():
-            value.set(format_amount(by_category[name]))
+        self.fit_notes()
+        self.empty.place_forget()
+        if not records:
+            self.empty.place(relx=.5, rely=.57, anchor="center")
+        self.count.set(str(len(records)))
+        self.total.set(money(sum(totals(records).values())))
+        self.summary.config(text=f"{self.total.get()}    /    записей: {self.count.get()}")
+        self.month = month
+        self.draw_month()
         return True
 
-    def close(self) -> None:
+    def draw_month(self):
+        m = self.month
+        self.heading.config(text=f"{m.start:%m.%Y}   /   Все категории")
+        self.spent.config(text=money(m.total))
+        self.compare.config(text=m.comparison)
+        self.chart.delete("all")
+        for i, (name, amount) in enumerate(m.amounts.items()):
+            y = i * 23 + 12
+            self.chart.create_text(0, y, text=name, anchor="w", font=("Segoe UI", -14), fill=NAVY)
+            bar = amount / max(1, max(m.amounts.values()))
+            self.chart.create_rectangle(93, y-4, 93+83*bar, y+4, fill=TEAL, width=0)
+            self.chart.create_text(306, y, text=format_amount(amount), anchor="e",
+                                   font=("Segoe UI", -14), fill=NAVY)
+        self.caption.config(text="Бюджет, ₽" if not m.budget else f"Бюджет, ₽    /    остаток {money(m.balance)}")
+        self.limit.set(format_amount(m.budget, False) if m.budget else "")
+        color = RED if m.budget and m.total >= m.budget else TEAL
+        if m.budget and m.budget * 80 <= m.total * 100 < m.budget * 100:
+            color = "#965400"
+        self.alert.config(text=m.state, fg=color)
+        self.advice.config(text=m.advice)
+
+    def set_limit(self):
+        try:
+            self.journal.set_budget(self.period[0], parse_amount(self.limit.get()))
+        except ValueError as exc:
+            self._message(str(exc), True)
+            return
+        except sqlite3.Error:
+            self._message("Не удалось записать бюджет.", True)
+            return
+        if self.refresh(self.period):
+            self._message("Бюджет месяца сохранён.")
+
+    def back(self):
+        if self.page:
+            self.page.destroy()
+            self.page = None
+            self.home.pack(fill="both", expand=True)
+
+    def show_page(self, title, text, action=None, callback=None):
+        self.back()
+        self.home.pack_forget()
+        page = self.page = tk.Frame(self.root, bg=WHITE, padx=42, pady=24)
+        page.pack(fill="both", expand=True, padx=20, pady=18)
+        label(page, title, 26, NAVY, True).pack(fill="x", pady=(0, 13))
+        bottom = tk.Frame(page, bg=WHITE)
+        bottom.pack(side="bottom", fill="x", pady=8)
+        button(bottom, "Вернуться в журнал", self.back).pack(side="left")
+        if action:
+            self.action = button(bottom, action, callback, True)
+            self.action.pack(side="right")
+        self.feedback = label(page, "", 15, TEAL)
+        self.feedback.pack(side="bottom", fill="x")
+        info = tk.Text(page, font=("Segoe UI", -18), fg=NAVY, relief="flat", wrap="word",
+                       spacing3=4, tabs=("360",))
+        info.insert("1.0", text)
+        info.config(state="disabled")
+        info.pack(fill="both", expand=True)
+
+    def help(self):
+        self.show_page("Справка", HELP)
+
+    def report(self):
+        if not self.refresh(self.period):
+            return
+        m = self.month
+        text = "\n".join(f"{name}\t{value}" for name, value in m.facts())
+        text += "\n\n" + "\n".join(f"{name}\t{money(value)}" for name, value in m.amounts.items())
+        self.show_page(f"Отчёт за {m.start:%m.%Y}    /    Все категории", text, "Сохранить HTML", self.export)
+
+    def export(self):
+        try:
+            path = self.month.export(self.journal.path.parent.parent / "reports")
+        except OSError:
+            self.feedback.config(text="Ошибка записи. Проверьте доступ к папке reports.", fg=RED)
+            return
+        self.feedback.config(text=f"Сохранено в reports  /  {path.name}", fg=TEAL)
+        self.action.config(text="Открыть отчёт", command=lambda: self.open_file(path))
+
+    def open_file(self, path):
+        try:
+            os.startfile(path)
+        except OSError:
+            self.feedback.config(text="Откройте файл из папки reports в браузере.", fg=RED)
+
+    def close(self):
         self.journal.close()
         self.root.destroy()
 
 
-def main() -> None:
+def main():
     root = tk.Tk()
     root.withdraw()
+    demo = "--demo" in sys.argv
+    path = BASE / "data" / ("demo.db" if demo else "expenses_v2.db")
     try:
-        journal = Journal(DB_PATH)
-    except (sqlite3.Error, OSError):
-        messagebox.showerror(
-            APP_NAME, "Не удалось открыть базу расходов. Проверьте папку data и файл expenses.db.",
-            parent=root,
-        )
+        first = not path.exists()
+        journal = Journal(path)
+        if first and demo:
+            fill(journal)
+    except (sqlite3.Error, OSError, ValueError):
+        messagebox.showerror(APP_NAME, f"Не удалось открыть {path.name}. Проверьте доступ к папке data и целостность базы.", parent=root)
         root.destroy()
         return
     ExpenseApp(root, journal)
