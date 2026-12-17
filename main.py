@@ -45,7 +45,7 @@ HELP = """Новая запись
 Дважной щелчок открывает запись целиком. После правки нажмите «Сохранить». Кнопка «Очистить» отменит правку. Удаление требует подтверждения.
 
 Период
-Обе границы включены. Задайте даты и категорию, затем нажмите «Применить». «Текущий месяц» сбросит фильтры. «Месяцем ранее» отсчитывается от начала применённого периода.
+Обе границы включены. Задайте даты и категорию, затем нажмите «Применить». «Итоги периода» покажут разбивку выборки. «Текущий месяц» сбросит фильтры. «Месяцем ранее» отсчитывается от начала применённого периода.
 
 Бюджет и отчёт
 Правая колонка учитывает все категории месяца первой даты фильтра. Укажите лимит и нажмите «Задать». С 80 % появится предупреждение. Разница рассчитана по всем записям двух месяцев. «Отчёт за месяц» открывает сводку. Файл HTML сохраняется в reports рядом с программой. Его можно открыть в браузере и распечатать."""
@@ -146,6 +146,7 @@ class ExpenseApp:
         label(top, "Журнал", 21, NAVY, True).pack(side="left")
         button(top, "Текущий месяц", self.reset_filter).pack(side="right")
         button(top, "Месяцем ранее", self.earlier).pack(side="right", padx=7)
+        button(top, "Итоги периода", self.breakdown).pack(side="right")
         filters = tk.Frame(left, bg=WHITE)
         filters.pack(fill="x", pady=10)
         self._field(filters, 0, self.filter_start, 11)
@@ -384,6 +385,13 @@ class ExpenseApp:
         self.alert.config(text=m.state, fg=color)
         self.advice.config(text=m.advice)
 
+    def breakdown(self):
+        start, end, name = self.period
+        amounts = totals(self.rows.values())
+        text = f"{name}\t{self.total.get()}\nЗаписей\t{self.count.get()}\n\n"
+        text += "\n".join(f"{k}\t{money(v)}" for k, v in amounts.items())
+        self.show_page(f"Итоги периода   /   {start:%d.%m.%Y} — {end:%d.%m.%Y}", text)
+
     def set_limit(self):
         try:
             self.journal.set_budget(self.period[0], parse_amount(self.limit.get()))
@@ -418,6 +426,9 @@ class ExpenseApp:
         self.feedback.pack(side="bottom", fill="x")
         info = tk.Text(page, font=("Segoe UI", -18), fg=NAVY, relief="flat", wrap="word",
                        spacing3=4, tabs=("360",))
+        scroll = ttk.Scrollbar(page, command=info.yview)
+        scroll.pack(side="right", fill="y")
+        info.config(yscrollcommand=scroll.set)
         info.insert("1.0", text)
         info.config(state="disabled")
         info.pack(fill="both", expand=True)
