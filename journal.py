@@ -67,39 +67,66 @@ def current_period(today: date) -> tuple[date, date]:
 
 
 def format_amount(kopecks: int, grouped: bool = True) -> str:
-    whole, remainder = divmod(kopecks, 100)
+    whole, remainder = divmod(abs(kopecks), 100)
     rubles = f"{whole:,}".replace(",", " ") if grouped else str(whole)
-    return f"{rubles},{remainder:02}"
+    return ("-" if kopecks < 0 else "") + f"{rubles},{remainder:02}"
 
 
 class Journal:
     def __init__(self, path: Path):
         path = path.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
-        existed = path.exists()
+        self.path = path
         self.connection = sqlite3.connect(path, timeout=0.75)
         try:
-            if not existed:
-                allowed = ", ".join(f"'{name}'" for name in CATEGORIES)
-                with self.connection:
-                    self.connection.execute(f"""
-                        CREATE TABLE IF NOT EXISTS expenses (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            expense_date TEXT NOT NULL,
-                            kopecks INTEGER NOT NULL
-                                CHECK (typeof(kopecks) = 'integer' AND kopecks BETWEEN 1 AND {MAX_KOPECKS}),
-                            category TEXT NOT NULL CHECK (category IN ({allowed})),
-                            note TEXT NOT NULL CHECK (length(note) <= 200)
-                        )
-                    """)
-            self.connection.execute(
-                "SELECT id, expense_date, kopecks, category, note FROM expenses LIMIT 0"
-            )
-            if self.connection.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            db = self.connection
+            db.execute("PRAGMA foreign_keys = ON")
+            if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
                 raise sqlite3.DatabaseError("Проверка целостности базы не пройдена.")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                self.create_tables()
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise sqlite3.DatabaseError("Нарушены связи в базе.")
+            db.execute("SELECT expense_date, category_id, note, kopecks FROM expenses LIMIT 0")
+            db.execute("SELECT month, kopecks FROM budgets LIMIT 0")
+            if set(row[0] for row in db.execute("SELECT name FROM categories")) != set(CATEGORIES):
+                raise sqlite3.DatabaseError("Неверный справочник категорий.")
         except BaseException:
             self.close()
             raise
+
+    def create_tables(self):
+        with self.connection as db:
+            db.execute("BEGIN")
+            db.execute("CREATE TABLE categories(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")
+            db.executemany("INSERT INTO categories(name) VALUES (?)", [(c,) for c in CATEGORIES])
+            db.execute("""
+                CREATE TABLE expenses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    expense_date TEXT NOT NULL CHECK(date(expense_date,'+0 days') IS expense_date),
+                    kopecks INTEGER NOT NULL CHECK(typeof(kopecks)='integer' AND kopecks BETWEEN 1 AND 99999999),
+                    category_id INTEGER NOT NULL REFERENCES categories(id),
+                    note TEXT NOT NULL CHECK(length(note)<=200)
+                )
+            """)
+            db.execute("CREATE INDEX by_date ON expenses(expense_date)")
+            db.execute("""
+                CREATE TABLE budgets (
+                    month TEXT PRIMARY KEY NOT NULL CHECK(strftime('%Y-%m',month||'-01') IS month),
+                    kopecks INTEGER NOT NULL CHECK(typeof(kopecks)='integer' AND kopecks BETWEEN 1 AND 99999999)
+                )
+            """)
+
+    def budget(self, day):
+        key = day.isoformat()[:7]
+        row = self.connection.execute("SELECT kopecks FROM budgets WHERE month=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_budget(self, day, amount):
+        key = day.isoformat()[:7]
+        with self.connection as db:
+            db.execute("INSERT INTO budgets VALUES (?,?) ON CONFLICT(month) DO UPDATE SET kopecks=excluded.kopecks",
+                       (key, amount))
 
     def close(self) -> None:
         self.connection.close()
@@ -111,14 +138,14 @@ class Journal:
     def add(self, data: ExpenseData) -> None:
         with self.connection:
             self.connection.execute(
-                "INSERT INTO expenses (expense_date, kopecks, category, note) VALUES (?, ?, ?, ?)",
+                "INSERT INTO expenses (expense_date, kopecks, category_id, note) VALUES (?, ?, (SELECT id FROM categories WHERE name=?), ?)",
                 self._values(data),
             )
 
     def update(self, expense_id: int, data: ExpenseData) -> None:
         with self.connection:
             result = self.connection.execute(
-                "UPDATE expenses SET expense_date = ?, kopecks = ?, category = ?, note = ? WHERE id = ?",
+                "UPDATE expenses SET expense_date = ?, kopecks = ?, category_id = (SELECT id FROM categories WHERE name=?), note = ? WHERE id = ?",
                 (*self._values(data), expense_id),
             )
         if result.rowcount == 0:
@@ -132,14 +159,14 @@ class Journal:
 
     def select(self, start: date, end: date, category: str) -> list[Expense]:
         sql = (
-            "SELECT id, expense_date, kopecks, category, note FROM expenses "
+            "SELECT e.id, expense_date, kopecks, name, note FROM expenses e JOIN categories c ON c.id=e.category_id "
             "WHERE expense_date BETWEEN ? AND ?"
         )
         params = [start.isoformat(), end.isoformat()]
         if category != ALL_CATEGORIES:
-            sql += " AND category = ?"
+            sql += " AND name = ?"
             params.append(category)
-        sql += " ORDER BY expense_date DESC, id DESC"
+        sql += " ORDER BY expense_date DESC, e.id DESC"
         return [
             Expense(key, ExpenseData(date.fromisoformat(day), kopecks, name, note))
             for key, day, kopecks, name, note in self.connection.execute(sql, params)
