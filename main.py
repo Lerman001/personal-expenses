@@ -3,6 +3,7 @@
 from datetime import date
 from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 import sys
 import os
 from analysis import Month, money, previous, totals
@@ -42,7 +43,7 @@ HELP = """Новая запись
 Введите дату ДД.ММ.ГГГГ не позднее сегодняшней. Сумма от 0,01 до 999 999,99 ₽ без пробелов, с точкой или запятой. Выберите категорию. Комментарий до 200 символов можно оставить пустым. Нажмите «Добавить».
 
 Работа со строкой
-Дважной щелчок открывает запись целиком. После правки нажмите «Сохранить». Кнопка «Очистить» отменит правку. Удаление требует подтверждения.
+Двойной щелчок открывает запись целиком. После правки нажмите «Сохранить». Кнопка «Очистить» отменит правку. Удаление требует подтверждения.
 
 Период
 Обе границы включены. Задайте даты и категорию, затем нажмите «Применить». «Итоги периода» покажут разбивку выборки. «Текущий месяц» сбросит фильтры. «Месяцем ранее» отсчитывается от начала применённого периода.
@@ -182,8 +183,13 @@ class ExpenseApp:
         self.table.bind("<Configure>", self.defer_fit)
         self.table.bind("<ButtonRelease-1>", self.defer_fit)
         self.fit_job = None
+        self.table.configure(yscrollcommand=lambda first, last: self.scrolled(scroll, first, last))
 
-    def defer_fit(self, event):
+    def scrolled(self, scroll, first, last):
+        scroll.set(first, last)
+        self.defer_fit()
+
+    def defer_fit(self, event=None):
         if self.fit_job:
             self.root.after_cancel(self.fit_job)
         self.fit_job = self.root.after_idle(self.fit_notes)
@@ -193,8 +199,14 @@ class ExpenseApp:
         import tkinter.font as font
         face = font.Font(family="Segoe UI", size=-15)
         width = self.table.column("Комментарий", "width") - 13
-        for key, row in self.rows.items():
-            text = row.data.note
+        self.fit_job = None
+        # Измерение текста средствами Tk нужно только для видимых строк.
+        visible = {self.table.identify_row(y) for y in range(0, self.table.winfo_height(), 12)}
+        visible.add(self.table.identify_row(self.table.winfo_height() - 1))
+        for key in visible:
+            if key not in self.rows:
+                continue
+            text = self.rows[key].data.note
             if len(text) * 18 > width and face.measure(text) > width:
                 lo, hi = 0, len(text)
                 while lo < hi:
@@ -204,7 +216,7 @@ class ExpenseApp:
                     else:
                         hi = mid - 1
                 text = text[:lo] + "…"
-            if text:
+            if text and self.table.set(key, "Комментарий") != text:
                 self.table.set(key, "Комментарий", text)
 
     def _budget(self):
@@ -351,9 +363,9 @@ class ExpenseApp:
         for index, (key, row) in enumerate(self.rows.items()):
             d = row.data
             self.table.insert("", "end", iid=key, values=(
-                d.day.strftime(DATE_FORMAT), d.category, "", format_amount(d.kopecks)
+                d.day.strftime(DATE_FORMAT), d.category, d.note, format_amount(d.kopecks)
             ), tags=("alternate",) if index % 2 else ())
-        self.fit_notes()
+        self.defer_fit()
         self.empty.place_forget()
         if not records:
             self.empty.place(relx=.5, rely=.57, anchor="center")
@@ -374,9 +386,11 @@ class ExpenseApp:
             y = i * 23 + 12
             self.chart.create_text(0, y, text=name, anchor="w", font=("Segoe UI", -14), fill=NAVY)
             bar = amount / max(1, max(m.amounts.values()))
-            self.chart.create_rectangle(93, y-4, 93+83*bar, y+4, fill=TEAL, width=0)
-            self.chart.create_text(306, y, text=format_amount(amount), anchor="e",
-                                   font=("Segoe UI", -14), fill=NAVY)
+            if amount:
+                self.chart.create_rectangle(93, y-4, 93+83*bar, y+4, fill=TEAL, width=0)
+            amount_text = format_amount(amount)
+            self.chart.create_text(306, y, text=amount_text, anchor="e",
+                                   font=("Segoe UI", -12 if len(amount_text) > 16 else -14), fill=NAVY)
         self.caption.config(text="Бюджет, ₽" if not m.budget else f"Бюджет, ₽    /    остаток {money(m.balance)}")
         self.limit.set(format_amount(m.budget, False) if m.budget else "")
         color = RED if m.budget and m.total >= m.budget else TEAL
@@ -464,16 +478,29 @@ class ExpenseApp:
         self.root.destroy()
 
 
+def open_journal(path, demo):
+    if demo and not path.exists():
+        # Публикуем заполненный файл только после успешного создания всех примеров.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=path.parent) as folder:
+            sample = Path(folder) / "demo.db"
+            journal = Journal(sample)
+            try:
+                fill(journal)
+            finally:
+                journal.close()
+            if not path.exists():
+                sample.rename(path)
+    return Journal(path)
+
+
 def main():
     root = tk.Tk()
     root.withdraw()
     demo = "--demo" in sys.argv
     path = BASE / "data" / ("demo.db" if demo else "expenses_v2.db")
     try:
-        first = not path.exists()
-        journal = Journal(path)
-        if first and demo:
-            fill(journal)
+        journal = open_journal(path, demo)
     except (sqlite3.Error, OSError, ValueError):
         messagebox.showerror(APP_NAME, f"Не удалось открыть {path.name}. Проверьте доступ к папке data и целостность базы.", parent=root)
         root.destroy()

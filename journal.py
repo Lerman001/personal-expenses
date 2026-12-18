@@ -77,18 +77,22 @@ class Journal:
         path = path.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
+        existing = path.exists()
+        if existing and path.stat().st_size == 0:
+            raise sqlite3.DatabaseError("Файл базы пуст. Проверьте резервную копию.")
         self.connection = sqlite3.connect(path, timeout=0.75)
         try:
             db = self.connection
             db.execute("PRAGMA foreign_keys = ON")
             if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
                 raise sqlite3.DatabaseError("Проверка целостности базы не пройдена.")
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+            if not existing:
                 self.create_tables()
             if db.execute("PRAGMA foreign_key_check").fetchone():
                 raise sqlite3.DatabaseError("Нарушены связи в базе.")
-            db.execute("SELECT expense_date, category_id, note, kopecks FROM expenses LIMIT 0")
+            db.execute("SELECT id, expense_date, category_id, note, kopecks FROM expenses LIMIT 0")
             db.execute("SELECT month, kopecks FROM budgets LIMIT 0")
+            db.execute("SELECT id FROM categories LIMIT 0")
             if set(row[0] for row in db.execute("SELECT name FROM categories")) != set(CATEGORIES):
                 raise sqlite3.DatabaseError("Неверный справочник категорий.")
         except BaseException:
